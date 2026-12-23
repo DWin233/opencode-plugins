@@ -1,0 +1,7 @@
+# 依赖与本地生成物
+node_modules/
+.tmp/
+*.log
+
+# 自托管加载点（junction，不纳入版本管理）
+.opencode/plugins/

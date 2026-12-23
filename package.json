@@ -1,0 +1,34 @@
+{
+  "name": "opencode-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Personal OpenCode V2 single-file plugins: ACP session reuse, dotenv injection, provider throttling",
+  "exports": {
+    "./acp-chat": "./src/acp-chat.ts",
+    "./inject-dotenv": "./src/inject-dotenv.ts",
+    "./provider-throttle": "./src/provider-throttle.js"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.1.2"
+  },
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opencode/plugin": ">=2.1.2",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.5.2"
+  },
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin"
+  ]
+}
