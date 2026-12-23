@@ -5,9 +5,9 @@
   "type": "module",
   "description": "Personal OpenCode V2 single-file plugins: ACP session reuse, dotenv injection, provider throttling",
   "exports": {
-    "./acp-chat": "./src/acp-chat.ts",
-    "./inject-dotenv": "./src/inject-dotenv.ts",
-    "./provider-throttle": "./src/provider-throttle.js"
+    "./acp-chat": "./plugins/acp-chat/index.ts",
+    "./inject-dotenv": "./plugins/inject-dotenv/index.ts",
+    "./provider-throttle": "./plugins/provider-throttle/index.js"
   },
   "scripts": {
     "test": "bun test",

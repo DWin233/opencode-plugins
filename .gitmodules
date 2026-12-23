@@ -1,0 +1,3 @@
+[submodule "plugins/opencode-magpie-models"]
+	path = plugins/opencode-magpie-models
+	url = https://github.com/DWin233/opencode-magpie-models.git

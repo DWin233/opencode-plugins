@@ -3,7 +3,7 @@
  *
  * 工具：acp_chat（可用 ACP_CHAT_TOOL_NAME 或插件 options.name 改名）
  *  - 每次调用 spawn 一个 ACP agent 进程（默认 `agy acp`）；
- *  - 首次调用 session/new，之后按 (agent, cwd, OpenCode sessionID) 自动映射：
+ *  - 首次调用 session/new，之后按 (agent, OpenCode sessionID) 自动映射（cwd 首次固化）：
  *    优先 session/resume（不回放历史），其次 session/load（丢弃历史回放）；
  *  - 显式 session_id 可恢复指定 ACP 会话；fresh: true 强制新会话并覆盖映射；
  *  - 只返回本轮新回复，不返回历史。
@@ -15,6 +15,9 @@
 
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { createInterface } from "node:readline"
 
 const PLUGIN_ID = "local.acp-chat"
@@ -46,8 +49,14 @@ interface SessionEntry {
     updatedAt: string
 }
 
-interface SessionState {
-    entries: SessionEntry[]
+interface SessionStore {
+    get(key: string): Promise<SessionEntry | undefined>
+    set(key: string, entry: SessionEntry): Promise<void>
+    scan(options: {
+        prefix: string
+        after?: string
+        limit?: number
+    }): Promise<{ entries: Array<{ key: string; value: unknown }>; next?: string }>
 }
 
 interface Pending {
@@ -59,6 +68,8 @@ interface RunResult {
     text: string
     sessionId: string
     resumed: boolean
+    fallback: boolean
+    thoughtLevel?: string
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
@@ -67,40 +78,149 @@ function isRecord(value: unknown): value is Record<string, any> {
 
 // ── 配置读取 ──────────────────────────────────────────────────
 
-function readAgents(options: any): Record<string, AcpAgentConfig> {
+function toAgentConfig(raw: unknown): AcpAgentConfig | undefined {
+    if (!isRecord(raw) || typeof raw.command !== "string" || !raw.command) return undefined
+    return {
+        command: raw.command,
+        args: Array.isArray(raw.args)
+            ? raw.args.filter((arg: unknown): arg is string => typeof arg === "string")
+            : [],
+        cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
+        env: isRecord(raw.env)
+            ? (Object.fromEntries(
+                  Object.entries(raw.env).filter(
+                      (entry): entry is [string, string] => typeof entry[1] === "string",
+                  ),
+              ) as Record<string, string>)
+            : undefined,
+        permissionMode: readPermissionMode(raw),
+        timeoutMs: typeof raw.timeoutMs === "number" && raw.timeoutMs >= 0 ? raw.timeoutMs : undefined,
+    }
+}
+
+/**
+ * agent 表来源（后者覆盖前者）：
+ * 默认 agy → oh-my-opencode-slim 全局 acpAgents → 项目 acpAgents
+ * → 插件 options.agents / ACP_CHAT_AGENTS。
+ */
+function readAgents(options: any, locationDirectory?: string): Record<string, AcpAgentConfig> {
+    const sources: Array<Record<string, unknown>> = []
+    for (const file of slimConfigPaths(locationDirectory)) {
+        const parsed = readJsoncFile(file)
+        if (isRecord(parsed) && isRecord(parsed.acpAgents)) sources.push(parsed.acpAgents)
+    }
+
     let configured: any = options?.agents
     if (!configured && process.env.ACP_CHAT_AGENTS) {
         try {
             configured = JSON.parse(process.env.ACP_CHAT_AGENTS)
         } catch {
-            // 非法 JSON 直接忽略，保留默认 agy
+            // 非法 JSON 直接忽略
         }
     }
-    const merged: Record<string, any> = {
+    if (isRecord(configured)) sources.push(configured)
+
+    const merged: Record<string, unknown> = {
         [DEFAULT_AGENT]: { command: "agy", args: ["acp"] },
-        ...(isRecord(configured) ? configured : {}),
     }
+    for (const source of sources) Object.assign(merged, source)
+
     const agents: Record<string, AcpAgentConfig> = {}
     for (const [name, raw] of Object.entries(merged)) {
-        if (!isRecord(raw) || typeof raw.command !== "string" || !raw.command) continue
-        agents[name] = {
-            command: raw.command,
-            args: Array.isArray(raw.args)
-                ? raw.args.filter((arg: unknown): arg is string => typeof arg === "string")
-                : [],
-            cwd: typeof raw.cwd === "string" ? raw.cwd : undefined,
-            env: isRecord(raw.env)
-                ? (Object.fromEntries(
-                      Object.entries(raw.env).filter(
-                          (entry): entry is [string, string] => typeof entry[1] === "string",
-                      ),
-                  ) as Record<string, string>)
-                : undefined,
-            permissionMode: readPermissionMode(raw),
-            timeoutMs: typeof raw.timeoutMs === "number" && raw.timeoutMs >= 0 ? raw.timeoutMs : undefined,
-        }
+        const config = toAgentConfig(raw)
+        if (config) agents[name] = config
     }
     return agents
+}
+
+function slimConfigPaths(locationDirectory?: string): string[] {
+    // 显式指定时只读该文件，便于测试与自定义部署
+    if (process.env.ACP_CHAT_OMO_CONFIG) return [process.env.ACP_CHAT_OMO_CONFIG]
+    const paths: string[] = []
+    const globalDir = path.join(os.homedir(), ".config", "opencode")
+    for (const name of ["oh-my-opencode-slim.json", "oh-my-opencode-slim.jsonc"]) {
+        paths.push(path.join(globalDir, name))
+    }
+    if (locationDirectory) {
+        for (const name of ["oh-my-opencode-slim.json", "oh-my-opencode-slim.jsonc"]) {
+            paths.push(path.join(locationDirectory, ".opencode", name))
+        }
+    }
+    return paths
+}
+
+function readJsoncFile(file: string): any {
+    try {
+        return parseJsonc(fs.readFileSync(file, "utf8"))
+    } catch {
+        return undefined
+    }
+}
+
+/** 零依赖 JSONC：去注释（字符串内不处理）与尾逗号。 */
+function parseJsonc(text: string): any {
+    let withoutComments = ""
+    let inString = false
+    for (let index = 0; index < text.length; index++) {
+        const char = text[index]
+        const next = text[index + 1]
+        if (inString) {
+            withoutComments += char
+            if (char === "\\") {
+                withoutComments += next ?? ""
+                index++
+            } else if (char === '"') {
+                inString = false
+            }
+            continue
+        }
+        if (char === '"') {
+            inString = true
+            withoutComments += char
+            continue
+        }
+        if (char === "/" && next === "/") {
+            while (index < text.length && text[index] !== "\n") index++
+            withoutComments += "\n"
+            continue
+        }
+        if (char === "/" && next === "*") {
+            index += 2
+            while (index < text.length && !(text[index] === "*" && text[index + 1] === "/")) index++
+            index++
+            continue
+        }
+        withoutComments += char
+    }
+
+    let cleaned = ""
+    inString = false
+    for (let index = 0; index < withoutComments.length; index++) {
+        const char = withoutComments[index]
+        if (inString) {
+            cleaned += char
+            if (char === "\\") {
+                cleaned += withoutComments[++index] ?? ""
+            } else if (char === '"') {
+                inString = false
+            }
+            continue
+        }
+        if (char === '"') {
+            inString = true
+            cleaned += char
+            continue
+        }
+        if (char === ",") {
+            let lookahead = index + 1
+            while (lookahead < withoutComments.length && /\s/.test(withoutComments[lookahead])) {
+                lookahead++
+            }
+            if (withoutComments[lookahead] === "}" || withoutComments[lookahead] === "]") continue
+        }
+        cleaned += char
+    }
+    return JSON.parse(cleaned)
 }
 
 function readToolName(options: any): string {
@@ -115,64 +235,137 @@ function readPermissionMode(value: any): PermissionMode | undefined {
     return mode === "ask" || mode === "allow" || mode === "reject" ? mode : undefined
 }
 
-// ── 会话映射持久化 ────────────────────────────────────────────
+function readStrictBinding(options: any): boolean {
+    const configured = options?.strictBinding ?? options?.strict_binding
+    if (typeof configured === "boolean") return configured
+    return process.env.ACP_CHAT_STRICT_BINDING !== "0"
+}
 
-function statePath(): string {
+function readDefaultThoughtLevel(options: any): string | undefined {
+    const configured =
+        options?.thoughtLevel ?? options?.thought_level ?? process.env.ACP_CHAT_THOUGHT_LEVEL
+    return typeof configured === "string" && configured ? configured : undefined
+}
+
+interface AgentBinding {
+    thoughtLevel?: string
+}
+
+function readBindings(options: any): Record<string, AgentBinding> {
+    let configured: any = options?.bindings
+    if (!configured && process.env.ACP_CHAT_BINDINGS) {
+        try {
+            configured = JSON.parse(process.env.ACP_CHAT_BINDINGS)
+        } catch {
+            // 非法 JSON 直接忽略
+        }
+    }
+    const bindings: Record<string, AgentBinding> = {}
+    if (!isRecord(configured)) return bindings
+    for (const [name, raw] of Object.entries(configured)) {
+        if (!isRecord(raw)) continue
+        const thoughtLevel =
+            typeof raw.thoughtLevel === "string" && raw.thoughtLevel ? raw.thoughtLevel : undefined
+        if (thoughtLevel) bindings[name] = { thoughtLevel }
+    }
+    return bindings
+}
+
+// ── 会话映射（OpenCode 插件存储） ────────────────────────────
+
+function isSessionEntry(value: unknown): value is SessionEntry {
     return (
-        process.env.ACP_CHAT_STATE ||
-        path.join(os.homedir(), ".local", "share", "opencode", "acp-chat-sessions.json")
+        isRecord(value) &&
+        typeof value.agent === "string" &&
+        typeof value.cwd === "string" &&
+        typeof value.sessionID === "string" &&
+        typeof value.acpSessionId === "string"
     )
 }
 
-function loadState(): SessionState {
-    try {
-        const parsed = JSON.parse(fs.readFileSync(statePath(), "utf8"))
-        if (isRecord(parsed) && Array.isArray(parsed.entries)) {
+function sessionKey(agent: string, sessionID: string): string {
+    const digest = createHash("sha1").update(sessionID).digest("hex")
+    return `sessions/${agent}/${digest}`
+}
+
+/** Windows 路径大小写/分隔符不敏感，比较前统一。 */
+function normalizeCwd(cwd: string): string {
+    const resolved = path.resolve(cwd)
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * 优先使用 OpenCode 提供的 ctx.storage（durable JSON KV，按插件作用域）：
+ * 每次 set 只写一个 key，不会像整文件覆盖那样丢别人的条目。
+ * 旧主机没有 storage 时退化为进程内 Map，只在本进程内有效。
+ */
+function createSessionStore(ctx: any): SessionStore {
+    const storage = ctx?.storage
+    if (storage && typeof storage.get === "function" && typeof storage.set === "function") {
+        return {
+            async get(key) {
+                const value = await storage.get(key)
+                return isSessionEntry(value) ? value : undefined
+            },
+            async set(key, entry) {
+                await storage.set(key, entry)
+            },
+            async scan(options) {
+                if (typeof storage.scan !== "function") return { entries: [] }
+                const page = await storage.scan(options)
+                const entries = Array.isArray(page?.entries)
+                    ? page.entries.filter(
+                          (item: unknown): item is { key: string; value: unknown } =>
+                              isRecord(item) && typeof item.key === "string",
+                      )
+                    : []
+                return {
+                    entries,
+                    next: typeof page?.next === "string" ? page.next : undefined,
+                }
+            },
+        }
+    }
+    const memory = new Map<string, SessionEntry>()
+    return {
+        async get(key) {
+            return memory.get(key)
+        },
+        async set(key, entry) {
+            memory.set(key, entry)
+        },
+        async scan(options) {
+            const limit = options.limit ?? 100
+            const all = [...memory.entries()]
+                .filter(([key]) => key.startsWith(options.prefix))
+                .filter(([key]) => !options.after || key > options.after)
+                .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            const page = all.slice(0, limit)
             return {
-                entries: parsed.entries.filter(
-                    (entry: unknown): entry is SessionEntry =>
-                        isRecord(entry) &&
-                        typeof entry.agent === "string" &&
-                        typeof entry.cwd === "string" &&
-                        typeof entry.sessionID === "string" &&
-                        typeof entry.acpSessionId === "string",
-                ),
+                entries: page.map(([key, value]) => ({ key, value })),
+                next: all.length > limit ? page[page.length - 1][0] : undefined,
+            }
+        },
+    }
+}
+
+/** 找出某个 ACP 会话当前归属的 OpenCode 会话（用于严格 1:1 校验）。 */
+async function findSessionOwner(
+    store: SessionStore,
+    agent: string,
+    acpSessionId: string,
+): Promise<SessionEntry | undefined> {
+    let cursor: string | undefined
+    do {
+        const page = await store.scan({ prefix: `sessions/${agent}/`, after: cursor, limit: 100 })
+        for (const item of page.entries) {
+            if (isSessionEntry(item.value) && item.value.acpSessionId === acpSessionId) {
+                return item.value
             }
         }
-    } catch {
-        // 首次运行或文件损坏：从空映射开始
-    }
-    return { entries: [] }
-}
-
-function saveState(state: SessionState): void {
-    const target = statePath()
-    try {
-        fs.mkdirSync(path.dirname(target), { recursive: true })
-        const temp = `${target}.${process.pid}.${Date.now()}.tmp`
-        fs.writeFileSync(temp, JSON.stringify(state, null, 2))
-        fs.renameSync(temp, target)
-    } catch {
-        // 映射只是便利功能：写盘失败不影响本次 ACP 调用
-    }
-}
-
-function lookupSession(state: SessionState, agent: string, cwd: string, sessionID: string): string | undefined {
-    return state.entries.find(
-        (entry) => entry.agent === agent && entry.cwd === cwd && entry.sessionID === sessionID,
-    )?.acpSessionId
-}
-
-function rememberSession(state: SessionState, entry: Omit<SessionEntry, "updatedAt">): void {
-    state.entries = state.entries.filter(
-        (item) =>
-            !(item.agent === entry.agent && item.cwd === entry.cwd && item.sessionID === entry.sessionID),
-    )
-    state.entries.push({ ...entry, updatedAt: new Date().toISOString() })
-    if (state.entries.length > MAX_STATE_ENTRIES) {
-        state.entries.splice(0, state.entries.length - MAX_STATE_ENTRIES)
-    }
-    saveState(state)
+        cursor = page.next
+    } while (cursor)
+    return undefined
 }
 
 // ── 同一会话串行化 ───────────────────────────────────────────
@@ -232,6 +425,7 @@ class AcpClient {
         private cwd: string,
         private ask: (title: string, metadata: Record<string, any>) => Promise<void>,
         private report?: (title: string, metadata: Record<string, any>) => void,
+        private onSessionReady?: (sessionId: string, resumed: boolean) => Promise<void>,
     ) {
         this.child = spawn(config.command, config.args, {
             cwd,
@@ -276,7 +470,13 @@ class AcpClient {
 
     async run(
         prompt: string,
-        options: { model?: string; sessionId?: string; fallbackToNew?: boolean },
+        options: {
+            model?: string
+            thoughtLevel?: string
+            defaultThoughtLevel?: string
+            sessionId?: string
+            fallbackToNew?: boolean
+        },
     ): Promise<RunResult> {
         const init = await this.request("initialize", createInitializeParams())
         this.authMethods = readAuthMethods(init)
@@ -284,12 +484,14 @@ class AcpClient {
 
         let created: any
         let resumed = false
+        let fallback = false
         if (options.sessionId) {
             try {
                 created = await this.resumeSession(options.sessionId, capabilities)
                 resumed = true
             } catch (error) {
                 if (!options.fallbackToNew || !isMissingSessionError(error)) throw error
+                fallback = true
                 created = await this.newSession()
             }
         } else {
@@ -301,21 +503,61 @@ class AcpClient {
             throw new Error(`ACP agent resumed '${sessionId}' instead of '${options.sessionId}'`)
         }
         this.sessionId = sessionId
+        // 先落盘映射再发 prompt：本轮超时/中断时，下一轮仍能续上已创建的会话
+        await this.onSessionReady?.(sessionId, resumed)
 
+        let sessionState = created
         if (options.model !== undefined) {
-            const option = readModelConfigOption(created)
-            if (!supportsModelValue(option.options, options.model)) {
-                throw new Error(`ACP model config option does not support '${options.model}'`)
+            const option = readConfigOption(sessionState, MODEL_OPTION_IDS)
+            if (resumed && option.currentValue !== options.model) {
+                throw new Error(
+                    `ACP session is using model '${option.currentValue}'; start a new session (fresh: true) to switch to '${options.model}'`,
+                )
             }
-            const updated = await this.request("session/set_config_option", {
-                sessionId,
-                configId: option.id,
-                value: options.model,
-            })
-            const confirmed = readModelConfigOption(updated)
-            if (confirmed.id !== option.id || confirmed.currentValue !== options.model) {
-                throw new Error(`ACP model selection was not confirmed as '${options.model}'`)
+            if (option.currentValue !== options.model) {
+                if (!supportsModelValue(option.options, options.model)) {
+                    throw new Error(`ACP model config option does not support '${options.model}'`)
+                }
+                const updated = await this.request("session/set_config_option", {
+                    sessionId,
+                    configId: option.id,
+                    value: options.model,
+                })
+                const confirmed = readConfigOption(updated, MODEL_OPTION_IDS)
+                if (confirmed.id !== option.id || confirmed.currentValue !== options.model) {
+                    throw new Error(`ACP model selection was not confirmed as '${options.model}'`)
+                }
+                sessionState = updated
             }
+        }
+
+        let thoughtLevel: string | undefined
+        // 默认值只作用于新会话；续聊保留 ACP 持久值（含手动 CLI 修改）
+        const targetThought =
+            options.thoughtLevel ?? (!resumed ? options.defaultThoughtLevel : undefined)
+        if (targetThought !== undefined) {
+            const option = readConfigOption(sessionState, THOUGHT_OPTION_IDS)
+            const resolved =
+                options.thoughtLevel !== undefined
+                    ? assertSupportedValue(option.options, targetThought, "thought level")
+                    : fallbackThoughtLevel(option.options, targetThought)
+            if (option.currentValue !== resolved) {
+                const updated = await this.request("session/set_config_option", {
+                    sessionId,
+                    configId: option.id,
+                    value: resolved,
+                })
+                const confirmed = readConfigOption(updated, THOUGHT_OPTION_IDS)
+                if (confirmed.id !== option.id || confirmed.currentValue !== resolved) {
+                    throw new Error(`ACP thought level was not confirmed as '${resolved}'`)
+                }
+                sessionState = updated
+            }
+            thoughtLevel = resolved
+        } else {
+            const current = findConfigOption(sessionState, THOUGHT_OPTION_IDS)
+            thoughtLevel =
+                typeof current?.currentValue === "string" ? current.currentValue : undefined
         }
 
         this.active = true
@@ -326,7 +568,7 @@ class AcpClient {
         await this.drain()
         this.active = false
         this.settled = true
-        return { text: this.output(), sessionId, resumed }
+        return { text: this.output(), sessionId, resumed, fallback, thoughtLevel }
     }
 
     private async newSession(): Promise<any> {
@@ -582,16 +824,31 @@ class AcpClient {
 
 // ── 协议字段读取 ────────────────────────────────────────────
 
-function readModelConfigOption(value: unknown): Record<string, any> {
+const MODEL_OPTION_IDS = ["model"]
+const THOUGHT_OPTION_IDS = ["thought_level", "reasoning_effort", "reasoning"]
+
+function matchesConfigOption(option: Record<string, any>, ids: string[]): boolean {
+    return ids.includes(String(option.id)) || ids.includes(String(option.category))
+}
+
+function findConfigOption(value: unknown, ids: string[]): Record<string, any> | undefined {
     const options = isRecord(value) ? value.configOptions : undefined
-    const models = Array.isArray(options)
-        ? options.filter(isRecord).filter((option) => option.id === "model" || option.category === "model")
-        : []
-    const model = models[0]
-    if (models.length !== 1 || typeof model?.id !== "string" || !model.id || model.type !== "select") {
-        throw new Error("ACP response must contain exactly one model config option")
+    if (!Array.isArray(options)) return undefined
+    return options.filter(isRecord).find((option) => matchesConfigOption(option, ids))
+}
+
+function readConfigOption(value: unknown, ids: string[]): Record<string, any> {
+    const matches = (() => {
+        const option = findConfigOption(value, ids)
+        if (!option) return []
+        const options = isRecord(value) ? value.configOptions : []
+        return Array.isArray(options) ? options.filter(isRecord).filter((item) => matchesConfigOption(item, ids)) : []
+    })()
+    const option = matches[0]
+    if (matches.length !== 1 || typeof option?.id !== "string" || !option.id || option.type !== "select") {
+        throw new Error(`ACP response must contain exactly one ${ids[0]} config option`)
     }
-    return model
+    return option
 }
 
 function supportsModelValue(options: unknown, value: string): boolean {
@@ -603,6 +860,48 @@ function supportsModelValue(options: unknown, value: string): boolean {
         }
         return option.value === value
     })
+}
+
+function readOptionValues(options: unknown): string[] {
+    if (!Array.isArray(options)) return []
+    const values: string[] = []
+    for (const option of options.filter(isRecord)) {
+        if (Array.isArray(option.options)) {
+            for (const item of option.options.filter(isRecord)) {
+                if (typeof item.value === "string") values.push(item.value)
+            }
+        } else if (typeof option.value === "string") {
+            values.push(option.value)
+        }
+    }
+    return values
+}
+
+function assertSupportedValue(options: unknown, value: string, label: string): string {
+    if (!supportsModelValue(options, value)) {
+        const offered = readOptionValues(options)
+        throw new Error(
+            `ACP ${label} config option does not support '${value}' (offered: ${offered.join(", ") || "none"})`,
+        )
+    }
+    return value
+}
+
+const THOUGHT_LEVEL_ORDER = ["low", "medium", "high", "xhigh", "max"]
+
+/** 默认值降级：取不高于目标档位的最高可用值，找不到则报错。 */
+function fallbackThoughtLevel(options: unknown, target: string): string {
+    const values = readOptionValues(options)
+    const targetIndex = THOUGHT_LEVEL_ORDER.indexOf(target)
+    if (targetIndex === -1) {
+        throw new Error(`Unknown thought level '${target}'; cannot choose a fallback`)
+    }
+    for (let index = targetIndex; index >= 0; index--) {
+        if (values.includes(THOUGHT_LEVEL_ORDER[index])) return THOUGHT_LEVEL_ORDER[index]
+    }
+    throw new Error(
+        `No offered thought level at or below '${target}' (offered: ${values.join(", ") || "none"})`,
+    )
 }
 
 function readSessionId(value: unknown): string {
@@ -800,42 +1099,69 @@ async function runAcpChat(
     ctx: any,
     context: any,
     agents: Record<string, AcpAgentConfig>,
-    defaultPermissionMode: PermissionMode,
+    store: SessionStore,
+    defaults: {
+        permissionMode: PermissionMode
+        strictBinding: boolean
+        defaultThoughtLevel?: string
+        bindings: Record<string, AgentBinding>
+    },
     input: any,
 ): Promise<{ content: string }> {
-    const agentName = typeof input.agent === "string" && input.agent ? input.agent : DEFAULT_AGENT
+    const requestedAgent = typeof input.agent === "string" && input.agent ? input.agent : undefined
+    const callerAgent =
+        typeof context?.agent === "string" && context.agent ? context.agent : undefined
+    const agentName =
+        requestedAgent ?? (callerAgent && agents[callerAgent] ? callerAgent : DEFAULT_AGENT)
     const config = agents[agentName]
     if (!config) {
         throw new Error(
             `Unknown ACP agent '${agentName}'. Configured agents: ${Object.keys(agents).join(", ") || "(none)"}`,
         )
     }
-    const cwd =
-        typeof input.cwd === "string" && input.cwd
-            ? input.cwd
-            : (config.cwd ?? ctx?.location?.directory)
-    if (!cwd) throw new Error("acp_chat requires a working directory")
-
+    const opencodeSessionID = typeof context?.sessionID === "string" ? context.sessionID : ""
+    if (!opencodeSessionID) {
+        throw new Error("acp_chat requires the host OpenCode sessionID for session binding")
+    }
     const permissionMode =
-        readPermissionMode(input) ?? config.permissionMode ?? defaultPermissionMode
+        readPermissionMode(input) ?? config.permissionMode ?? defaults.permissionMode
     const timeoutMs =
         typeof input.timeout_ms === "number" ? input.timeout_ms : (config.timeoutMs ?? 0)
-
-    const opencodeSessionID = typeof context?.sessionID === "string" ? context.sessionID : ""
-    const state = loadState()
     const fresh = input.fresh === true
     const explicitSessionId =
         typeof input.session_id === "string" && input.session_id ? input.session_id : undefined
-    const resumeId =
-        explicitSessionId ?? (fresh ? undefined : lookupSession(state, agentName, cwd, opencodeSessionID))
+    if (fresh && explicitSessionId) {
+        throw new Error("acp_chat fresh and session_id are mutually exclusive")
+    }
+    const explicitCwd = typeof input.cwd === "string" && input.cwd ? input.cwd : undefined
+    const key = sessionKey(agentName, opencodeSessionID)
 
-    await assertLaunchPermission(ctx, context, agentName, config, cwd, resumeId)
+    // 同一 OpenCode 会话的调用串行；锁内读取映射，避免并发时互相覆盖
+    return withLock([agentName, opencodeSessionID].join("\u0000"), async () => {
+        const entry = await store.get(key)
+        // fresh 视为全新会话：不再受旧映射的 cwd 约束
+        const bound = fresh ? undefined : entry
+        // cwd 只在首次建会话时固化；续聊复用 entry.cwd，避免 cwd 变化导致“假性遗忘”
+        const cwd = bound?.cwd ?? explicitCwd ?? config.cwd ?? ctx?.location?.directory
+        if (!cwd) throw new Error("acp_chat requires a working directory")
+        if (bound && explicitCwd && normalizeCwd(explicitCwd) !== normalizeCwd(bound.cwd)) {
+            throw new Error(
+                `acp_chat session is bound to '${bound.cwd}', but cwd '${explicitCwd}' was requested`,
+            )
+        }
+        const resumeId = explicitSessionId ?? (fresh ? undefined : entry?.acpSessionId)
 
-    // 恢复同一 ACP 会话的并发调用必须串行；新建会话按 OpenCode 会话串行
-    const lockKey = resumeId
-        ? `session:${resumeId}`
-        : `new:${[agentName, cwd, opencodeSessionID].join("\u0000")}`
-    return withLock(lockKey, async () => {
+        if (defaults.strictBinding && explicitSessionId && explicitSessionId !== entry?.acpSessionId) {
+            const owner = await findSessionOwner(store, agentName, explicitSessionId)
+            if (owner && owner.sessionID !== opencodeSessionID) {
+                throw new Error(
+                    `ACP session '${explicitSessionId}' is already bound to OpenCode session '${owner.sessionID}'`,
+                )
+            }
+        }
+
+        await assertLaunchPermission(ctx, context, agentName, config, cwd, resumeId)
+
         const client = new AcpClient(
             agentName,
             { ...config, permissionMode },
@@ -846,6 +1172,20 @@ async function runAcpChat(
                 await assertInnerPermission(ctx, context, `acp:${agentName}:${title}`, metadata)
             },
             (title, metadata) => reportProgress(context, { title, ...metadata }),
+            async (sessionId) => {
+                // 会话一旦创建/恢复成功就先落盘：后续 prompt 超时也不会丢失映射
+                try {
+                    await store.set(key, {
+                        agent: agentName,
+                        cwd,
+                        sessionID: opencodeSessionID,
+                        acpSessionId: sessionId,
+                        updatedAt: new Date().toISOString(),
+                    })
+                } catch {
+                    // 映射写入失败不影响本次 ACP 调用
+                }
+            },
         )
 
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -877,25 +1217,33 @@ async function runAcpChat(
 
             const work = client.run(input.prompt, {
                 model: typeof input.model === "string" && input.model ? input.model : undefined,
+                thoughtLevel:
+                    typeof input.thought_level === "string" && input.thought_level
+                        ? input.thought_level
+                        : undefined,
+                defaultThoughtLevel:
+                    defaults.bindings[agentName]?.thoughtLevel ?? defaults.defaultThoughtLevel,
                 sessionId: resumeId,
-                fallbackToNew: explicitSessionId === undefined,
+                fallbackToNew: !explicitSessionId,
             })
             // 超时/中断先返回时，避免后台 run 的 rejection 变成未处理异常
             work.catch(() => {})
             const result = await Promise.race([work, interruption])
 
-            rememberSession(state, {
-                agent: agentName,
-                cwd,
-                sessionID: opencodeSessionID,
-                acpSessionId: result.sessionId,
-            })
             reportProgress(context, {
                 status: result.resumed ? "resumed" : "new-session",
                 agent: agentName,
                 sessionId: result.sessionId,
+                thoughtLevel: result.thoughtLevel,
             })
-            return { content: result.text }
+            const notes: string[] = []
+            if (result.fallback) {
+                notes.push("[acp_chat: previous session unavailable, started a new session]")
+            }
+            if (input.include_session_id === true) {
+                notes.push(`[acp_session: ${result.sessionId}]`)
+            }
+            return { content: notes.length ? `${result.text}\n\n${notes.join("\n")}` : result.text }
         } finally {
             if (timer !== undefined) clearTimeout(timer)
             signal?.removeEventListener?.("abort", abort)
@@ -913,12 +1261,21 @@ export default {
             console.error(`[${PLUGIN_ID}] host does not expose ctx.tool.transform; tool not registered`)
             return
         }
-        const agents = readAgents(ctx.options)
+        const agents = readAgents(
+            ctx.options,
+            ctx.location?.directory ?? ctx.location?.project?.directory,
+        )
         const toolName = readToolName(ctx.options)
-        const defaultPermissionMode =
-            readPermissionMode(ctx.options) ??
-            readPermissionMode({ permission_mode: process.env.ACP_CHAT_PERMISSION_MODE }) ??
-            "ask"
+        const store = createSessionStore(ctx)
+        const defaults = {
+            permissionMode:
+                readPermissionMode(ctx.options) ??
+                readPermissionMode({ permission_mode: process.env.ACP_CHAT_PERMISSION_MODE }) ??
+                "ask",
+            strictBinding: readStrictBinding(ctx.options),
+            defaultThoughtLevel: readDefaultThoughtLevel(ctx.options),
+            bindings: readBindings(ctx.options),
+        }
 
         await ctx.tool.transform((editor: any) => {
             editor.add({
@@ -946,10 +1303,20 @@ export default {
                             description:
                                 "Start a new ACP session and replace this OpenCode session's mapping",
                         },
+                        include_session_id: {
+                            type: "boolean",
+                            description:
+                                "Append the ACP session id to the reply as [acp_session: <id>], so a later call can pass it back explicitly",
+                        },
                         model: {
                             type: "string",
                             description:
                                 "Optional exact ACP-advertised model selector for this invocation, validated against the agent's config options.",
+                        },
+                        thought_level: {
+                            type: "string",
+                            description:
+                                "Optional ACP reasoning/thinking level selector (config option thought_level), validated and confirmed like model.",
                         },
                         cwd: {
                             type: "string",
@@ -972,7 +1339,7 @@ export default {
                 },
                 options: { codemode: false },
                 execute: async (input: any, context: any) =>
-                    await runAcpChat(ctx, context, agents, defaultPermissionMode, input),
+                    await runAcpChat(ctx, context, agents, store, defaults, input),
             })
         })
     },

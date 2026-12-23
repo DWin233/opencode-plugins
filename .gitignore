@@ -3,5 +3,5 @@ node_modules/
 .tmp/
 *.log
 
-# 自托管加载点（junction，不纳入版本管理）
+# 自托管加载点（符号链接/junction，不纳入版本管理）
 .opencode/plugins/
