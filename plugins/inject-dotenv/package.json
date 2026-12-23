@@ -1,0 +1,13 @@
+{
+  "name": "opencode-inject-dotenv",
+  "version": "1.0.0",
+  "description": "OpenCode V2 plugin: inject .env values into process and shell environments",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts"
+  ],
+  "license": "MIT"
+}

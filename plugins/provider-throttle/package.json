@@ -1,0 +1,13 @@
+{
+  "name": "opencode-provider-throttle",
+  "version": "0.1.0",
+  "description": "OpenCode V2 plugin: per-provider RPM sliding-window throttling (deprecated)",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js"
+  ],
+  "license": "MIT"
+}

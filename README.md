@@ -10,7 +10,7 @@
 opencode-plugins/
 ├─ package.json        # 包元数据、exports、脚本
 ├─ tsconfig.json       # 仅类型检查（noEmit）
-├─ plugins/            # 插件目录包（每个目录一个入口文件）
+├─ plugins/            # 插件目录包（每个目录含 package.json 与入口文件）
 │  ├─ acp-chat/index.ts
 │  ├─ inject-dotenv/index.ts
 │  └─ provider-throttle/index.js
