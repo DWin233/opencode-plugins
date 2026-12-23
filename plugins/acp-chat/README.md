@@ -10,7 +10,7 @@
 
 ## 加载
 
-执行 `bun run deploy` 复制到 `~/.config/opencode/plugins/acp-chat.ts`（OpenCode 全局插件目录，自动加载）。自动加载的副本不带插件 `options`，配置用 `ACP_CHAT_*` 环境变量。
+在 `opencode.json(c)` 的 `plugins` 数组里引用 `plugins/acp-chat` 目录，或把 `index.ts` 复制到 `.opencode/plugins/` / `~/.config/opencode/plugins/`。自动加载的副本不带插件 `options`，配置用 `ACP_CHAT_*` 环境变量。
 
 ## 版本记录
 

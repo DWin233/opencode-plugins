@@ -21,7 +21,7 @@
 
 ## 加载
 
-执行 `bun run deploy` 复制到 `~/.config/opencode/plugins/inject-dotenv.ts`（全局自动加载）。
+把 `index.ts` 复制到 `~/.config/opencode/plugins/inject-dotenv.ts`（全局自动加载），或放进项目 `.opencode/plugins/`。
 
 ## 版本记录
 

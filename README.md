@@ -1,6 +1,8 @@
 # opencode-plugins
 
-个人 OpenCode V2 单文件插件集合。每个插件保持单文件实现，放在 `plugins/<name>/index.*`，由全局 `opencode.jsonc` 的 `plugins` 数组显式加载，避免多份副本。
+个人 OpenCode V2 单文件插件集合。每个插件保持单文件实现，放在 `plugins/<name>/index.*`，通过 `opencode.json(c)` 的 `plugins` 数组引用，或复制到插件目录加载。
+
+公开仓库：<https://github.com/DWin233/opencode-plugins>
 
 ## 目录结构
 
@@ -40,15 +42,16 @@ git submodule update --init --recursive
 
 ## 加载方式
 
-运行时加载的是**复制副本**，不是本仓库源码：`bun run deploy` 会把
+两种方式都可行：
 
-- `plugins/acp-chat/index.ts` → `~/.config/opencode/plugins/acp-chat.ts`
-- `plugins/inject-dotenv/index.ts` → `~/.config/opencode/plugins/inject-dotenv.ts`
+- **显式引用**：在 `opencode.json(c)` 的 `plugins` 数组里加入插件目录，例如
+  `{ "package": "F:\\code\\opencode-plugins\\plugins\\acp-chat", "options": {} }`。
+  条目必须是目录（实测单文件路径会报 `configured plugin path must be a directory`）。
+- **复制加载**：把入口文件复制到项目 `.opencode/plugins/` 或全局 `~/.config/opencode/plugins/`。两者都自动加载，全局目录同时接受子目录形态。
 
-复制到 OpenCode 全局插件目录（该目录自动加载）。这样开发环境的改动不会扰乱已部署版本，需要生效时重新执行 `bun run deploy`。
+本机现状：用未入库的本地脚本 `scripts/deploy-global.ps1` 把 `acp-chat`、`inject-dotenv` 复制到全局插件目录，以隔离开发副本与已部署版本；`provider-throttle` 已弃用，不部署。
 
-- `provider-throttle` 已弃用，不部署。
-- 全局副本没有插件 `options`，`acp-chat` 的配置改用 `ACP_CHAT_*` 环境变量。
+注意：自动加载的副本没有插件 `options`，这类部署要用 `ACP_CHAT_*` 环境变量配置 `acp-chat`。
 
 ## 开发
 
@@ -76,3 +79,9 @@ bun test
 2026-12-23 目录包重构：`src/<plugin>.ts` → `plugins/<name>/index.*`（显式 `plugins` 数组只接受目录条目）；加载统一到全局 `~/.config/opencode/opencode.jsonc`，项目内 junction/符号链接与 Control 条目不再需要。
 
 2026-12-23 部署方式改为复制副本：`bun run deploy`（`scripts/deploy-global.ps1`）把 `acp-chat`、`inject-dotenv` 复制到 `~/.config/opencode/plugins/` 全局自动加载，不再从仓库路径直接加载，开发改动与已部署版本隔离。
+
+2026-12-23 仓库公开（<https://github.com/DWin233/opencode-plugins>）；部署脚本仅保留在本地、不入库，README 改为描述通用加载方式。
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
