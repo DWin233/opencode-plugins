@@ -3,7 +3,7 @@
 OpenCode V2 本地插件：让 ACP agent（默认 `agy acp`）在多轮调用之间复用同一个 ACP 会话。
 
 - 开发源码：`F:\code\opencode-plugins\plugins\acp-chat\index.ts`
-- 运行版本：复制到 `~/.config/opencode/plugins/acp-chat.ts`（全局自动加载），或在 `opencode.json(c)` 的 `plugins` 数组引用插件目录（见 README「加载方式」）
+- 运行版本：全局 `opencode.jsonc` 安装 `github:DWin233/opencode-plugins#acp-chat@0.1.0::path:plugins/acp-chat`（见 README「加载方式」）
 - 工具名：`acp_chat`
 - 会话映射：OpenCode 插件存储 `ctx.storage`（key 形如 `sessions/agy/<sha1>`）
 - 零依赖：只用 `node:` 内置模块，不修改 oh-my-opencode-slim 或 agy 的任何文件

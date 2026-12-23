@@ -42,16 +42,24 @@ git submodule update --init --recursive
 
 ## 加载方式
 
-两种方式都可行：
+插件按 **git tag + 子路径** 被 OpenCode 直接安装，不再复制文件。全局 `~/.config/opencode/opencode.jsonc`：
 
-- **显式引用**：在 `opencode.json(c)` 的 `plugins` 数组里加入插件目录，例如
-  `{ "package": "F:\\code\\opencode-plugins\\plugins\\acp-chat", "options": {} }`。
-  条目必须是目录（实测单文件路径会报 `configured plugin path must be a directory`）。
-- **复制加载**：把入口文件复制到项目 `.opencode/plugins/` 或全局 `~/.config/opencode/plugins/`。两者都自动加载，全局目录同时接受子目录形态。
+```jsonc
+{
+    "package": "github:DWin233/opencode-plugins#acp-chat@0.1.0::path:plugins/acp-chat",
+    "options": {
+        "thoughtLevel": "high",
+        "bindings": { "agy-general": { "thoughtLevel": "xhigh" } }
+    }
+},
+"github:DWin233/opencode-plugins#inject-dotenv@1.0.0::path:plugins/inject-dotenv"
+```
 
-本机现状：用未入库的本地脚本 `scripts/deploy-global.ps1` 把 `acp-chat`、`inject-dotenv` 复制到全局插件目录，以隔离开发副本与已部署版本；`provider-throttle` 已弃用，不部署。
-
-注意：自动加载的副本没有插件 `options`，这类部署要用 `ACP_CHAT_*` 环境变量配置 `acp-chat`。
+- 语法：`github:<owner>/<repo>#<tag>::path:<subdir>`；子目录必须含 `package.json`，否则安装报 `Could not read package.json`。
+- 也可用 `opencode plugin add '<spec>'` 安装；tag 是固定版本，升级时改 tag 重新安装。
+- tag 部署与开发副本隔离：仓库里的改动不会影响已安装版本。
+- `provider-throttle` 已弃用，不安装。
+- 也支持把插件目录直接放进 `.opencode/plugins/` 或全局插件目录。
 
 ## 开发
 
@@ -81,6 +89,8 @@ bun test
 2026-12-23 部署方式改为复制副本：`bun run deploy`（`scripts/deploy-global.ps1`）把 `acp-chat`、`inject-dotenv` 复制到 `~/.config/opencode/plugins/` 全局自动加载，不再从仓库路径直接加载，开发改动与已部署版本隔离。
 
 2026-12-23 仓库公开（<https://github.com/DWin233/opencode-plugins>）；部署脚本仅保留在本地、不入库，README 改为描述通用加载方式。
+
+2026-12-23 部署改为 git tag + 子路径：全局 `opencode.jsonc` 直接安装 `github:DWin233/opencode-plugins#<plugin>@<version>::path:plugins/<plugin>`；插件目录补充 `package.json`；全局插件目录中的复制副本已移除。
 
 ## License
 

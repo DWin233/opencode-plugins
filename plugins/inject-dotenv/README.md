@@ -21,7 +21,13 @@
 
 ## 加载
 
-把 `index.ts` 复制到 `~/.config/opencode/plugins/inject-dotenv.ts`（全局自动加载），或放进项目 `.opencode/plugins/`。
+全局 `opencode.jsonc`：
+
+```jsonc
+"github:DWin233/opencode-plugins#inject-dotenv@1.0.0::path:plugins/inject-dotenv"
+```
+
+也可把 `index.ts` 复制到 `~/.config/opencode/plugins/` 或项目 `.opencode/plugins/`。
 
 ## 版本记录
 

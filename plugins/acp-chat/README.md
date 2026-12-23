@@ -10,7 +10,16 @@
 
 ## 加载
 
-在 `opencode.json(c)` 的 `plugins` 数组里引用 `plugins/acp-chat` 目录，或把 `index.ts` 复制到 `.opencode/plugins/` / `~/.config/opencode/plugins/`。自动加载的副本不带插件 `options`，配置用 `ACP_CHAT_*` 环境变量。
+全局 `opencode.jsonc` 按 tag 安装：
+
+```jsonc
+{
+    "package": "github:DWin233/opencode-plugins#acp-chat@0.1.0::path:plugins/acp-chat",
+    "options": {}
+}
+```
+
+也可把 `index.ts` 复制到 `.opencode/plugins/` / `~/.config/opencode/plugins/`；自动加载的副本不带插件 `options`，配置用 `ACP_CHAT_*` 环境变量。
 
 ## 版本记录
 
